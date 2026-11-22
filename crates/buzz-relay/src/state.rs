@@ -757,7 +757,9 @@ impl AppState {
                 tokio::select! {
                     entry = audit_rx.recv() => {
                         match entry {
-                            Some(entry) => log_audit_entry(&audit_for_worker, entry).await,
+                            Some(entry) => {
+                                log_audit_batch(&audit_for_worker, entry, &mut audit_rx).await;
+                            }
                             None => break, // channel closed
                         }
                     }
@@ -772,8 +774,7 @@ impl AppState {
             // Drain: recv() returns buffered entries, then None once empty.
             let mut drained = 0u32;
             while let Some(entry) = audit_rx.recv().await {
-                log_audit_entry(&audit_for_worker, entry).await;
-                drained += 1;
+                drained += log_audit_batch(&audit_for_worker, entry, &mut audit_rx).await;
             }
             if drained > 0 {
                 tracing::info!(drained, "audit worker flushed remaining entries");
@@ -1289,14 +1290,37 @@ impl AuditShutdownHandle {
 
 /// Log a single audit entry with metrics. Extracted so the normal loop
 /// and the post-cancel drain share the same logic.
-async fn log_audit_entry(audit: &buzz_audit::AuditService, entry: buzz_audit::NewAuditEntry) {
-    let t = std::time::Instant::now();
-    if let Err(e) = audit.log(entry).await {
-        metrics::counter!("buzz_audit_log_errors_total").increment(1);
-        tracing::error!("Audit log failed: {e}");
-    } else {
-        metrics::histogram!("buzz_audit_log_seconds").record(t.elapsed().as_secs_f64());
+/// Most queued audit entries written in one transaction. Nothing waits to fill
+/// a batch: only what is already queued is taken.
+const AUDIT_BATCH_MAX: usize = 256;
+
+/// Writes `first` plus whatever else is already queued (up to
+/// [`AUDIT_BATCH_MAX`]) as one batch. Returns how many entries it took.
+///
+/// A failed entry is counted and logged, then dropped, as before: no retry.
+async fn log_audit_batch(
+    audit: &buzz_audit::AuditService,
+    first: buzz_audit::NewAuditEntry,
+    rx: &mut mpsc::Receiver<buzz_audit::NewAuditEntry>,
+) -> u32 {
+    let mut batch = vec![first];
+    while batch.len() < AUDIT_BATCH_MAX {
+        let Ok(entry) = rx.try_recv() else { break };
+        batch.push(entry);
     }
+    let taken = batch.len() as u32;
+    metrics::histogram!("buzz_audit_batch_size").record(f64::from(taken));
+
+    let t = std::time::Instant::now();
+    for result in audit.log_batch(batch).await {
+        if let Err(e) = result {
+            metrics::counter!("buzz_audit_log_errors_total").increment(1);
+            tracing::error!("Audit log failed: {e}");
+        } else {
+            metrics::histogram!("buzz_audit_log_seconds").record(t.elapsed().as_secs_f64());
+        }
+    }
+    taken
 }
 
 impl std::fmt::Debug for AppState {

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt as _;
 use sqlx::{Acquire, PgPool, Row};
@@ -20,6 +22,38 @@ use crate::{
 /// invariant is testable without a database.
 fn log_timestamp() -> DateTime<Utc> {
     to_storage_precision(Utc::now())
+}
+
+/// Builds the next entry of a community's chain from its current head.
+///
+/// The single source of the chain rules (seq = head + 1, `prev_hash` = head
+/// hash, hash over the entry), shared by [`AuditService::log`] and
+/// [`AuditService::log_batch`] so the two can never write different chains.
+fn chain_entry(
+    head: Option<(i64, Vec<u8>)>,
+    entry: NewAuditEntry,
+    created_at: DateTime<Utc>,
+) -> Result<AuditEntry, AuditError> {
+    let (prev_seq, prev_hash) = match head {
+        Some((seq, hash)) => (seq, Some(hash)),
+        None => (0, None), // community's first entry
+    };
+
+    let mut audit_entry = AuditEntry {
+        // The stored row keys on the raw UUID; the typed `CommunityId` on the
+        // input is the provenance fence, dereferenced here at the DB boundary.
+        community_id: *entry.community_id.as_uuid(),
+        seq: prev_seq + 1,
+        hash: Vec::new(),
+        prev_hash,
+        action: entry.action,
+        actor_pubkey: entry.actor_pubkey,
+        object_id: entry.object_id,
+        detail: entry.detail,
+        created_at,
+    };
+    audit_entry.hash = compute_hash(&audit_entry)?.to_vec();
+    Ok(audit_entry)
 }
 
 /// Per-community advisory lock key. Derived in Postgres from the community UUID
@@ -86,8 +120,6 @@ impl AuditService {
     ) -> Result<AuditEntry, AuditError> {
         let mut tx = conn.begin().await?;
 
-        // The stored row keys on the raw UUID; the typed `CommunityId` on the
-        // input is the provenance fence, dereferenced here at the DB boundary.
         let community_id = *entry.community_id.as_uuid();
 
         // Head of THIS community's chain — scoped by community_id.
@@ -98,32 +130,11 @@ impl AuditService {
         )
         .bind(community_id)
         .fetch_optional(&mut *tx)
-        .await?;
+        .await?
+        .map(|row| (row.get::<i64, _>("seq"), row.get::<Vec<u8>, _>("hash")));
 
-        let (prev_seq, prev_hash): (i64, Option<Vec<u8>>) = match head {
-            Some(row) => (
-                row.get::<i64, _>("seq"),
-                Some(row.get::<Vec<u8>, _>("hash")),
-            ),
-            None => (0, None), // community's first entry
-        };
-        let seq = prev_seq + 1;
-
-        let created_at: DateTime<Utc> = log_timestamp();
-
-        let mut audit_entry = AuditEntry {
-            community_id,
-            seq,
-            hash: Vec::new(),
-            prev_hash,
-            action: entry.action,
-            actor_pubkey: entry.actor_pubkey,
-            object_id: entry.object_id,
-            detail: entry.detail,
-            created_at,
-        };
-
-        audit_entry.hash = compute_hash(&audit_entry)?.to_vec();
+        let audit_entry = chain_entry(head, entry, log_timestamp())?;
+        let seq = audit_entry.seq;
 
         debug!(seq, "writing audit entry");
 
@@ -149,6 +160,134 @@ impl AuditService {
         tx.commit().await?;
 
         Ok(audit_entry)
+    }
+
+    /// Append several entries in one transaction, with the same chain
+    /// `entries.iter().map(log)` would write: per community, arrival order,
+    /// consecutive `seq`, each `prev_hash` the previous entry's hash.
+    ///
+    /// Each involved community's advisory lock is taken once (in a fixed order,
+    /// so two batchers cannot deadlock) and its chain head is read once; the
+    /// hashes are chained in memory and all rows go in with one `INSERT`.
+    /// `pg_advisory_xact_lock` and the session-level `pg_advisory_lock` used by
+    /// [`AuditService::log`] share one lock space, so single and batched
+    /// writers (on any relay process) still exclude each other.
+    ///
+    /// Returns one result per input, in input order. If the batch transaction
+    /// fails, nothing from it is kept and each entry is retried alone through
+    /// [`AuditService::log`], so one bad entry cannot lose its neighbors.
+    #[instrument(skip(self, entries), fields(batch = entries.len()))]
+    pub async fn log_batch(
+        &self,
+        entries: Vec<NewAuditEntry>,
+    ) -> Vec<Result<AuditEntry, AuditError>> {
+        if entries.len() <= 1 {
+            return self.log_each(entries).await;
+        }
+        match self.log_batch_inner(&entries).await {
+            Ok(written) => written.into_iter().map(Ok).collect(),
+            Err(e) => {
+                warn!(
+                    batch = entries.len(),
+                    "audit batch failed, writing entries one at a time: {e}"
+                );
+                self.log_each(entries).await
+            }
+        }
+    }
+
+    async fn log_each(&self, entries: Vec<NewAuditEntry>) -> Vec<Result<AuditEntry, AuditError>> {
+        let mut results = Vec::with_capacity(entries.len());
+        for entry in entries {
+            results.push(self.log(entry).await);
+        }
+        results
+    }
+
+    async fn log_batch_inner(
+        &self,
+        entries: &[NewAuditEntry],
+    ) -> Result<Vec<AuditEntry>, AuditError> {
+        let mut tx = self.pool.begin().await?;
+
+        // Lock each community once, always in the same (sorted) order. The
+        // lock key text is built exactly as in `log`.
+        let mut lock_keys: Vec<String> = entries
+            .iter()
+            .map(|e| format!("{AUDIT_LOCK_NAMESPACE}{}", e.community_id))
+            .collect();
+        lock_keys.sort_unstable();
+        lock_keys.dedup();
+        for lock_key in &lock_keys {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(lock_key)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        // Every community's chain head in one round trip.
+        let mut communities: Vec<Uuid> =
+            entries.iter().map(|e| *e.community_id.as_uuid()).collect();
+        communities.sort_unstable();
+        communities.dedup();
+        let mut heads: HashMap<Uuid, (i64, Vec<u8>)> = sqlx::query(
+            "SELECT c AS community_id, h.seq, h.hash
+             FROM unnest($1::uuid[]) AS c,
+                  LATERAL (SELECT seq, hash FROM audit_log
+                           WHERE community_id = c
+                           ORDER BY seq DESC LIMIT 1) h",
+        )
+        .bind(&communities)
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(|row| {
+            (
+                row.get::<Uuid, _>("community_id"),
+                (row.get::<i64, _>("seq"), row.get::<Vec<u8>, _>("hash")),
+            )
+        })
+        .collect();
+
+        // Chain in arrival order; each community's head advances as we go.
+        let mut written: Vec<AuditEntry> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let head = heads.remove(entry.community_id.as_uuid());
+            let audit_entry = chain_entry(head, entry.clone(), log_timestamp())?;
+            heads.insert(
+                audit_entry.community_id,
+                (audit_entry.seq, audit_entry.hash.clone()),
+            );
+            written.push(audit_entry);
+        }
+
+        debug!(count = written.len(), "writing audit batch");
+
+        sqlx::query(
+            r#"
+            INSERT INTO audit_log
+                (community_id, seq, hash, prev_hash, action, actor_pubkey, object_id, detail, created_at)
+            SELECT * FROM UNNEST(
+                $1::uuid[], $2::bigint[], $3::bytea[], $4::bytea[], $5::varchar[],
+                $6::bytea[], $7::text[], $8::jsonb[], $9::timestamptz[]
+            )
+            "#,
+        )
+        .bind(written.iter().map(|e| e.community_id).collect::<Vec<_>>())
+        .bind(written.iter().map(|e| e.seq).collect::<Vec<_>>())
+        .bind(written.iter().map(|e| e.hash.clone()).collect::<Vec<_>>())
+        .bind(written.iter().map(|e| e.prev_hash.clone()).collect::<Vec<_>>())
+        .bind(written.iter().map(|e| e.action.as_str()).collect::<Vec<_>>())
+        .bind(written.iter().map(|e| e.actor_pubkey.clone()).collect::<Vec<_>>())
+        .bind(written.iter().map(|e| e.object_id.clone()).collect::<Vec<_>>())
+        .bind(written.iter().map(|e| e.detail.clone()).collect::<Vec<_>>())
+        .bind(written.iter().map(|e| e.created_at).collect::<Vec<_>>())
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        Ok(written)
     }
 
     /// Verify the hash chain for one community over `[from_seq, to_seq]`.
@@ -521,6 +660,159 @@ mod tests {
         // No entries for this fresh community.
         assert!(!svc
             .verify_chain(CommunityId::from_uuid(c), 1, 100)
+            .await
+            .unwrap());
+    }
+
+    /// Runs without Postgres: the shared chaining step links seq and hashes.
+    #[test]
+    fn chain_entry_links_seq_and_prev_hash() {
+        let c = Uuid::new_v4();
+        let ts = log_timestamp();
+        let e1 = chain_entry(None, new_entry(c, AuditAction::EventCreated), ts).unwrap();
+        let e2 = chain_entry(
+            Some((e1.seq, e1.hash.clone())),
+            new_entry(c, AuditAction::EventCreated),
+            ts,
+        )
+        .unwrap();
+        assert_eq!((e1.seq, e2.seq), (1, 2));
+        assert!(e1.prev_hash.is_none());
+        assert_eq!(e2.prev_hash.as_deref(), Some(e1.hash.as_slice()));
+        assert_eq!(e2.hash, compute_hash(&e2).unwrap().to_vec());
+    }
+
+    /// The same inputs written one at a time (communities `s`) and as one batch
+    /// (communities `b`) give the same chain shape, and both verify.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn batch_writes_the_same_chain_as_single_writes() {
+        let _g = db_lock().lock().await;
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let svc = AuditService::new(pool.clone());
+        let (s0, s1) = (make_community(&pool).await, make_community(&pool).await);
+        let (b0, b1) = (make_community(&pool).await, make_community(&pool).await);
+
+        // Start both pairs from a non-empty chain so the head read is covered.
+        for c in [s0, s1, b0, b1] {
+            svc.log(new_entry(c, AuditAction::ChannelCreated))
+                .await
+                .unwrap();
+        }
+
+        // Interleaved arrival order across two communities.
+        let order = [0usize, 1, 0, 0, 1, 1, 0];
+        let singles: Vec<Uuid> = order.iter().map(|&i| [s0, s1][i]).collect();
+        let batched: Vec<Uuid> = order.iter().map(|&i| [b0, b1][i]).collect();
+        let inputs: Vec<NewAuditEntry> = singles
+            .iter()
+            .map(|c| new_entry(*c, AuditAction::EventCreated))
+            .collect();
+
+        let mut expected = Vec::new();
+        for e in &inputs {
+            expected.push(svc.log(e.clone()).await.unwrap());
+        }
+        let batch_inputs: Vec<NewAuditEntry> = inputs
+            .iter()
+            .zip(&batched)
+            .map(|(e, c)| NewAuditEntry {
+                community_id: CommunityId::from_uuid(*c),
+                ..e.clone()
+            })
+            .collect();
+        let got: Vec<AuditEntry> = svc
+            .log_batch(batch_inputs)
+            .await
+            .into_iter()
+            .map(|r| r.unwrap())
+            .collect();
+
+        assert_eq!(got.len(), expected.len());
+        for (g, x) in got.iter().zip(&expected) {
+            // hash and created_at differ (community id and clock are hashed);
+            // everything the chain rules decide must match.
+            assert_eq!(g.seq, x.seq);
+            assert_eq!(g.prev_hash.is_some(), x.prev_hash.is_some());
+            assert_eq!(g.action, x.action);
+            assert_eq!(g.actor_pubkey, x.actor_pubkey);
+            assert_eq!(g.object_id, x.object_id);
+            assert_eq!(g.detail, x.detail);
+        }
+
+        // Each batched row is stored exactly as returned, links to its
+        // predecessor, and the unchanged verifier accepts both pairs.
+        for c in [b0, b1] {
+            let rows = svc
+                .get_entries(CommunityId::from_uuid(c), 1, 100)
+                .await
+                .unwrap();
+            let returned: Vec<&AuditEntry> = got.iter().filter(|e| e.community_id == c).collect();
+            assert_eq!(rows.len(), returned.len() + 1);
+            for (row, ret) in rows[1..].iter().zip(returned) {
+                assert_eq!(row, ret);
+            }
+            for w in rows.windows(2) {
+                assert_eq!(w[1].prev_hash.as_deref(), Some(w[0].hash.as_slice()));
+            }
+            let last = rows.last().unwrap().seq;
+            assert!(svc
+                .verify_chain(CommunityId::from_uuid(c), 1, last)
+                .await
+                .unwrap());
+        }
+        for c in [s0, s1] {
+            let last = svc
+                .get_entries(CommunityId::from_uuid(c), 1, 100)
+                .await
+                .unwrap()
+                .len() as i64;
+            assert!(svc
+                .verify_chain(CommunityId::from_uuid(c), 1, last)
+                .await
+                .unwrap());
+        }
+    }
+
+    /// An entry that cannot be written (its community does not exist, so the
+    /// foreign key fails) sinks the batch transaction; the others are then
+    /// written one at a time, with no gap in seq and a chain that verifies.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn failing_entry_does_not_lose_its_neighbors() {
+        let _g = db_lock().lock().await;
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let svc = AuditService::new(pool.clone());
+        let a = make_community(&pool).await;
+        let b = make_community(&pool).await;
+        let missing = Uuid::new_v4();
+
+        let results = svc
+            .log_batch(vec![
+                new_entry(a, AuditAction::EventCreated),
+                new_entry(missing, AuditAction::EventCreated),
+                new_entry(b, AuditAction::EventCreated),
+                new_entry(a, AuditAction::ChannelCreated),
+            ])
+            .await;
+
+        assert_eq!(results.len(), 4);
+        assert!(results[1].is_err(), "the orphan entry must fail");
+        let seqs: Vec<Option<i64>> = results
+            .iter()
+            .map(|r| r.as_ref().ok().map(|e| e.seq))
+            .collect();
+        assert_eq!(seqs, [Some(1), None, Some(1), Some(2)]);
+        assert!(svc
+            .verify_chain(CommunityId::from_uuid(a), 1, 2)
+            .await
+            .unwrap());
+        assert!(svc
+            .verify_chain(CommunityId::from_uuid(b), 1, 1)
             .await
             .unwrap());
     }
