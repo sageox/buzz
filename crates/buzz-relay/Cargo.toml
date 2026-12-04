@@ -51,11 +51,12 @@ dashmap = { workspace = true }
 futures-util = { workspace = true }
 deadpool-redis = { workspace = true }
 redis = { workspace = true }
-# Redis TLS (rediss://, e.g. ElastiCache) uses rustls, which needs a process
-# CryptoProvider installed at startup. Both aws-lc-rs and ring are compiled in
-# transitively, so rustls can't auto-select one — we install ring explicitly in
-# main(). Mirrors buzz-acp's rustls setup for wss://.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# Outbound TLS (rediss:// to ElastiCache, PostgreSQL, S3, wss://) uses rustls,
+# which needs a process CryptoProvider installed at startup. Both aws-lc-rs and
+# ring are compiled in transitively, so rustls can't auto-select one — we
+# install aws-lc-rs explicitly in main(). `prefer-post-quantum` lists the
+# X25519MLKEM768 hybrid key exchange first; ring has no ML-KEM.
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std"] }
 sqlx = { workspace = true }
 reqwest = { workspace = true }
 base64 = "0.22"
