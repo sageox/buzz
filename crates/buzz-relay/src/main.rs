@@ -5,6 +5,14 @@ use std::sync::Arc;
 use tracing::{error, info, warn};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
+/// The rustls provider installed as the process default at startup.
+///
+/// `prefer-post-quantum` puts `X25519MLKEM768` first in its key-exchange group
+/// list and sends its key share in the first flight.
+fn tls_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
 fn log_env_filter(rust_log: Option<&str>) -> EnvFilter {
     EnvFilter::new(rust_log.unwrap_or("buzz_relay=info"))
 }
@@ -85,11 +93,14 @@ const USAGE_METRICS_LOCK_KEY: i64 = 0x4255_5A5A_4D45_5452;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Install the ring CryptoProvider for rustls. Required before any rustls
-    // TLS connection (rediss:// to ElastiCache, wss://, S3 over TLS): both
-    // aws-lc-rs and ring are compiled in transitively, so rustls can't
-    // auto-select a provider and would panic at first use without this.
-    rustls::crypto::ring::default_provider()
+    // Install the process-default rustls CryptoProvider. Required before any
+    // rustls TLS connection (rediss:// to ElastiCache, PostgreSQL, wss://, S3
+    // over TLS): both aws-lc-rs and ring are compiled in transitively, so
+    // rustls can't auto-select a provider and would panic at first use without
+    // this. aws-lc-rs is chosen because ring has no ML-KEM, so only aws-lc-rs
+    // can offer the X25519MLKEM768 hybrid key exchange to servers that support
+    // it; classical groups stay in the list for servers that don't.
+    tls_crypto_provider()
         .install_default()
         .expect("failed to install rustls crypto provider");
 
@@ -2107,5 +2118,19 @@ mod tests {
     fn test_idle_timeout_is_at_least_three_usage_intervals() {
         assert_eq!(idle_timeout_secs(None, 300), 900);
         assert_eq!(idle_timeout_secs(Some(10), 1_000), 3_000);
+    }
+}
+
+#[cfg(test)]
+mod tls_provider_tests {
+    use super::tls_crypto_provider;
+    use rustls::NamedGroup;
+
+    #[test]
+    fn hybrid_post_quantum_group_is_offered_first_with_classical_fallback() {
+        let provider = tls_crypto_provider();
+        let groups: Vec<NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups.first(), Some(&NamedGroup::X25519MLKEM768));
+        assert!(groups.contains(&NamedGroup::X25519));
     }
 }
